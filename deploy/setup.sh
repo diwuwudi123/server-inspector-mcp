@@ -6,8 +6,10 @@ umask 077
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
   printf '%s\n' 'Usage: bash deploy/setup.sh [--binary /absolute/prebuilt/server-inspector]' \
+    '       bash deploy/setup.sh add-log  # alias + absolute directory + purpose; no project needed' \
     'Run on a Linux server. Binary, config and service logs stay in this clone.' \
-    'Requires Python 3.9+, a running Supervisor, and Go (unless --binary is supplied).'
+    'Install requires Python 3.9+, running Supervisor, and Go (unless --binary is supplied).' \
+    'add-log uses existing config/binary; no Go build, and restarts the installed service.'
   exit 0
 fi
 [[ $(uname -s) == Linux ]] || { printf '%s\n' 'setup: run this script on the target Linux server.' >&2; exit 2; }

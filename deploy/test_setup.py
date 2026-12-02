@@ -152,7 +152,7 @@ class SetupTests(unittest.TestCase):
         self.assertFalse(any(args == ['supervisorctl', 'reread'] for args, _ in self.calls))
 
     def test_interactive_multiple_sources_no_secret_echo(self):
-        replies = ['127.0.0.1:18080', 'chosen-private-token', 'y', 'example', 'Example project',
+        replies = ['127.0.0.1:18080', 'chosen-private-token', 'n', 'y', 'example', 'Example project',
                    'y', 'api', '/srv/api', 'Request and error output', 'y', 'worker', '/srv/worker', 'Background jobs', 'n', 'n',
                    'y', 'first_db', '', '', 'reader', 'first-private-password', '',
                    'y', 'second_db', '', '', 'reader', 'second-private-password', '', 'n']
@@ -165,11 +165,97 @@ class SetupTests(unittest.TestCase):
         for value in ['chosen-private-token', 'first-private-password', 'second-private-password']:
             self.assertNotIn(value, self.output.getvalue())
         self.assertEqual(setup.source_count(config), 4)
-        with patch('sys.stdin', io.StringIO('\n\nn\nn\n')), contextlib.redirect_stdout(self.output):
+        with patch('sys.stdin', io.StringIO('\n\nn\nn\nn\n')), contextlib.redirect_stdout(self.output):
             generated = setup.new_config()
         self.assertGreaterEqual(len(generated['http']['token']), 32)
         with self.assertRaises(setup.SetupError), patch('sys.stdin', io.StringIO('')), contextlib.redirect_stdout(self.output):
             setup.ask('required input')
+
+    def run_add_log(self, replies='extra\n/srv/extra-logs\nShared operational logs\n', fail_validation=False, fail_restart=False, installed=True):
+        path = self.repo / 'config.json'
+        if not path.exists():
+            path.write_text(json.dumps(self.config()))
+            path.chmod(0o600)
+        (self.repo / 'bin').mkdir(exist_ok=True)
+        shutil.copyfile(self.binary, self.repo / 'bin/server-inspector')
+        (self.repo / 'bin/server-inspector').chmod(0o755)
+        if installed:
+            (self.system / 'mcp-server.conf').write_text(setup.render_supervisor(self.repo, self.owner))
+        def run(args, **kwargs):
+            self.calls.append((args, kwargs))
+            bad = (fail_validation and '-check-config' in args) or (fail_restart and args == ['supervisorctl', 'restart', 'mcp-server'])
+            if '-check-config' in args:
+                candidate = Path(args[args.index('-config') + 1])
+                self.assertEqual(candidate.stat().st_mode & 0o777, 0o600)
+                self.assertIn('extra', json.loads(candidate.read_text())['logs'])
+            return subprocess.CompletedProcess(args, int(bad), b'mcp-server RUNNING pid 1\n', b'')
+        with patch.object(setup, 'SUPERVISOR_CONFIG_DIR', self.system), patch.object(setup.shutil, 'which', return_value='/stub/supervisorctl'), \
+             patch.object(setup.subprocess, 'run', side_effect=run), patch.object(setup, 'check_health') as health, \
+             patch('sys.stdin', io.StringIO(replies)), contextlib.redirect_stdout(self.output):
+            setup.add_log(self.repo)
+        return health
+
+    def test_add_independent_log_preserves_data_and_restarts_installed_service(self):
+        before = self.config()
+        health = self.run_add_log()
+        path = self.repo / 'config.json'
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved['http'], before['http'])
+        self.assertEqual(saved['mysql'], before['mysql'])
+        self.assertEqual(saved['projects'], before['projects'])
+        self.assertEqual(saved['logs']['extra'], {'root': '/srv/extra-logs', 'description': 'Shared operational logs'})
+        self.assertEqual(path.stat().st_uid, self.owner.pw_uid)
+        self.assertEqual(path.stat().st_gid, self.owner.pw_gid)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        commands = [args for args, _ in self.calls]
+        self.assertEqual(commands[0], ['supervisorctl', 'pid'])
+        self.assertIn('-check-config', commands[1])
+        self.assertEqual(commands[2:], [['supervisorctl', 'restart', 'mcp-server'], ['supervisorctl', 'status', 'mcp-server']])
+        health.assert_called_once_with(path)
+        self.assertIn('authenticated HTTP health check passed', self.output.getvalue())
+        self.assertNotIn('private-password', self.output.getvalue())
+        self.assertNotIn('Project ID', self.output.getvalue())
+
+    def test_add_log_validation_and_activation_failures_are_distinct(self):
+        path = self.repo / 'config.json'
+        original = json.dumps(self.config()).encode()
+        path.write_bytes(original)
+        with self.assertRaises(setup.SetupError):
+            self.run_add_log(fail_validation=True)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(any(args == ['supervisorctl', 'restart', 'mcp-server'] for args, _ in self.calls))
+        self.assertNotIn('RUNNING', self.output.getvalue())
+        self.calls = []
+        self.output = io.StringIO()
+        with self.assertRaisesRegex(setup.SetupError, 'configuration saved, but service activation failed'):
+            self.run_add_log(fail_restart=True)
+        self.assertIn('extra', json.loads(path.read_text())['logs'])
+        self.assertNotIn('RUNNING', self.output.getvalue())
+
+    def test_add_log_rejects_duplicates_and_relative_roots(self):
+        for replies in ['api\n', 'extra\nrelative/path\n']:
+            with self.subTest(replies=replies):
+                self.calls = []
+                with self.assertRaises(setup.SetupError):
+                    self.run_add_log(replies=replies)
+                self.assertFalse(any('-check-config' in args for args, _ in self.calls))
+                self.assertNotIn('logs', json.loads((self.repo / 'config.json').read_text()))
+
+    def test_add_log_without_installed_service_reports_config_only(self):
+        self.run_add_log(installed=False)
+        self.assertTrue((self.repo / 'config.json').is_file())
+        self.assertFalse(any(args[0] == 'supervisorctl' for args, _ in self.calls))
+        self.assertIn('service is not installed', self.output.getvalue())
+        self.assertNotIn('RUNNING', self.output.getvalue())
+
+    def test_first_run_can_configure_logs_without_project_or_database(self):
+        replies = ['','', 'y', 'standalone', '/srv/standalone/logs', 'Independent application logs', 'n', 'n', 'n']
+        with patch('sys.stdin', io.StringIO('\n'.join(replies) + '\n')), contextlib.redirect_stdout(self.output):
+            config = setup.new_config()
+        self.assertEqual(config['logs']['standalone']['description'], 'Independent application logs')
+        self.assertFalse(config['projects'])
+        self.assertFalse(config['mysql']['databases'])
+        self.assertEqual(setup.source_count(config), 1)
 
     def test_health_checks_authentication_and_exact_service_identity(self):
         path = self.repo / 'config.json'

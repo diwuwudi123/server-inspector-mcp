@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Configure and activate this server-side clone without printing its secrets."""
 import argparse
+import configparser
 import getpass
 import ipaddress
 import json
@@ -69,10 +70,23 @@ def account(username):
         raise SetupError('runtime account does not exist; create/authorize it first') from None
 
 
+def prompt_log(logs, reserved=()):
+    alias = name(ask('Log directory alias'), 'log alias')
+    if alias in logs or alias in reserved:
+        raise SetupError('log alias is already configured; choose a distinct alias')
+    root = ask('Absolute log directory path')
+    if not Path(root).is_absolute():
+        raise SetupError('log directory path must be absolute')
+    logs[alias] = {'root': root, 'description': ask('What is this log directory used for?')}
+    return alias
+
+
 def new_config():
     listen = ask('HTTP loopback listen address', '127.0.0.1:18080')
     token = ask('HTTP token (hidden; blank generates a random token)', secret=True) or secrets.token_urlsafe(32)
-    config = {'http': {'listen': listen, 'token': token}, 'projects': {}, 'mysql': {'databases': {}}}
+    config = {'http': {'listen': listen, 'token': token}, 'logs': {}, 'projects': {}, 'mysql': {'databases': {}}}
+    while confirm('Add an independent log directory (no project required)?'):
+        prompt_log(config['logs'])
     while confirm('Add a project with log directories?'):
         project = name(ask('Project ID'), 'project')
         if project in config['projects']:
@@ -80,13 +94,7 @@ def new_config():
         description = ask('Project purpose/description')
         logs = {}
         while confirm('Add a log directory to this project?'):
-            alias = name(ask('Log directory alias'), 'log alias')
-            if alias in logs:
-                raise SetupError('log alias is already configured in this project')
-            root = ask('Absolute log directory path')
-            if not Path(root).is_absolute():
-                raise SetupError('log directory path must be absolute')
-            logs[alias] = {'root': root, 'description': ask('What is this log directory used for?')}
+            prompt_log(logs, config['logs'])
         if not logs:
             raise SetupError('a log project needs at least one directory')
         config['projects'][project] = {'description': description, 'logs': logs}
@@ -171,6 +179,79 @@ def check_health(config_path):
     raise SetupError('authenticated HTTP health check failed; inspect runtime-logs/supervisor.stderr.log')
 
 
+def write_private_config(path, data, uid, gid):
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, 'wb') as handle:
+        handle.write(data)
+        os.fchown(handle.fileno(), uid, gid)
+
+
+def restart_service(config_path):
+    run_checked(['supervisorctl', 'restart', PROGRAM], 'Supervisor restart')
+    status = run_checked(['supervisorctl', 'status', PROGRAM], 'Supervisor status').decode()
+    if not re.match(r'^mcp-server\s+RUNNING(?:\s|$)', status):
+        raise SetupError('Supervisor did not report mcp-server RUNNING')
+    check_health(config_path)
+
+
+def add_log(repo):
+    supervisor_path(repo)
+    config_path = repo / 'config.json'
+    binary = repo / 'bin/server-inspector'
+    if config_path.is_symlink() or not config_path.is_file():
+        raise SetupError('add-log requires an existing regular clone/config.json; run setup first')
+    if (repo / 'bin').is_symlink() or binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
+        raise SetupError('add-log requires clone/bin/server-inspector; run setup first')
+    original = config_path.read_bytes()
+    metadata = config_path.stat()
+    try:
+        config = json.loads(original)
+        if not isinstance(config, dict) or (config.get('logs') is not None and not isinstance(config['logs'], dict)):
+            raise ValueError()
+        owner = account(pwd.getpwuid(metadata.st_uid).pw_name)
+        reserved = {alias for project in (config.get('projects') or {}).values() for alias in ((project or {}).get('logs') or {})}
+        if config.get('logs') is None:
+            config['logs'] = {}
+    except (ValueError, KeyError, AttributeError, TypeError):
+        raise SetupError('existing config.json is invalid; it was preserved') from None
+    service_file = SUPERVISOR_CONFIG_DIR / 'mcp-server.conf'
+    installed = service_file.exists()
+    if service_file.is_symlink():
+        raise SetupError('refusing a symlink Supervisor configuration')
+    if installed:
+        service = configparser.ConfigParser()
+        try:
+            service.read(service_file)
+            if service.get('program:mcp-server', 'directory') != str(repo):
+                raise SetupError('mcp-server is installed for a different clone; use that clone or run setup here first')
+        except configparser.Error:
+            raise SetupError('cannot verify the installed Supervisor configuration; config was preserved') from None
+        if not shutil.which('supervisorctl'):
+            raise SetupError('supervisorctl is required to activate this installed service')
+        run_checked(['supervisorctl', 'pid'], 'Supervisor connection')
+    alias = prompt_log(config.setdefault('logs', {}), reserved)
+    with tempfile.TemporaryDirectory(prefix='.setup.', dir=repo) as temporary:
+        stage = Path(temporary)
+        stage.chmod(0o755)
+        prepared = stage / 'config.json'
+        data = (json.dumps(config, ensure_ascii=False, indent=2) + '\n').encode()
+        write_private_config(prepared, data, metadata.st_uid, metadata.st_gid)
+        run_checked([str(binary), '-config', str(prepared), '-transport', 'http', '-check-config'],
+                    'Log configuration validation as runtime account', **runtime_options(owner))
+        if config_path.is_symlink() or config_path.read_bytes() != original:
+            raise SetupError('config.json changed during add-log; no update was applied')
+        os.replace(prepared, config_path)
+    if installed:
+        try:
+            restart_service(config_path)
+        except SetupError:
+            raise SetupError('log configuration saved, but service activation failed; inspect runtime-logs and rerun setup or restart mcp-server') from None
+        print('Log directory added; mcp-server RUNNING; authenticated HTTP health check passed.')
+    else:
+        print('Log directory added to config.json; service is not installed. Run bash deploy/setup.sh to activate it.')
+    print('Source alias: ' + alias)
+
+
 def install(repo, supplied_binary=None):
     supervisor_path(repo)
     for path in [repo / 'bin', repo / 'config.json', repo / 'runtime-logs', SUPERVISOR_CONFIG_DIR / 'mcp-server.conf']:
@@ -219,10 +300,7 @@ def install(repo, supplied_binary=None):
             run_checked(['go', 'build', '-buildvcs=false', '-trimpath', '-o', str(candidate), '.'], 'Go build (check Go version/dependencies)', cwd=repo, env=env)
         candidate.chmod(0o755)
         prepared_config = stage / 'config.json'
-        descriptor = os.open(prepared_config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, 'wb') as handle:
-            handle.write(original if original is not None else (json.dumps(config, ensure_ascii=False, indent=2) + '\n').encode())
-        os.chown(prepared_config, owner.pw_uid, owner.pw_gid)
+        write_private_config(prepared_config, original if original is not None else (json.dumps(config, ensure_ascii=False, indent=2) + '\n').encode(), owner.pw_uid, owner.pw_gid)
         run_checked([str(candidate), '-config', str(prepared_config), '-transport', 'http', '-check-config'],
                     'Configuration validation as runtime account (check config, HTTP settings and clone directory access)', **runtime_options(owner))
         # Nothing above this point replaces a running binary/configuration or touches Supervisor.
@@ -250,11 +328,7 @@ def install(repo, supplied_binary=None):
                 service_file.unlink(missing_ok=True)
     run_checked(['supervisorctl', 'reread'], 'Supervisor reread')
     run_checked(['supervisorctl', 'update', PROGRAM], 'Supervisor update')
-    run_checked(['supervisorctl', 'restart', PROGRAM], 'Supervisor restart')
-    status = run_checked(['supervisorctl', 'status', PROGRAM], 'Supervisor status').decode()
-    if not re.match(r'^mcp-server\s+RUNNING(?:\s|$)', status):
-        raise SetupError('Supervisor did not report mcp-server RUNNING')
-    check_health(config_path)
+    restart_service(config_path)
     print('mcp-server RUNNING; authenticated HTTP health check passed.')
     print('Installation: ' + str(repo))
     print('MCP URL on this server: http://' + (config['http'].get('listen') or '127.0.0.1:18080') + '/mcp')
@@ -263,17 +337,24 @@ def install(repo, supplied_binary=None):
 
 def main():
     parser = argparse.ArgumentParser(description='Install and start this clone on the current Linux server.')
+    parser.add_argument('action', nargs='?', choices=['install', 'add-log'], default='install', help='install (default), or add one independent log directory to existing config')
     parser.add_argument('--binary', help='existing executable server-inspector binary; skips Go build')
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SetupError('run with sudo bash deploy/setup.sh')
-    install(Path(__file__).resolve().parent.parent, args.binary)
+    repo = Path(__file__).resolve().parent.parent
+    if args.action == 'add-log':
+        if args.binary:
+            raise SetupError('add-log uses the existing installed binary; omit --binary')
+        add_log(repo)
+    else:
+        install(repo, args.binary)
 
 
 if __name__ == '__main__':
     try:
         main()
-    except (SetupError, OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+    except (SetupError, OSError, ValueError, TypeError, AttributeError, KeyError, configparser.Error) as error:
         # OS exceptions can echo credential-bearing config/binary names or arbitrary subprocess text.
         print('setup: ' + (str(error) if isinstance(error, SetupError) else 'installation failed; check paths, permissions and configuration (details withheld)'), file=sys.stderr)
         sys.exit(1)

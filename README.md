@@ -18,11 +18,12 @@ bash deploy/setup.sh
 
 - HTTP 回环监听地址，默认 `127.0.0.1:18080`。
 - Bearer token：隐藏输入，留空自动随机生成，不打印。
-- 可重复添加项目、项目说明，以及每个项目的多个日志别名、绝对目录和用途说明。
+- 可直接重复添加独立日志目录：别名、绝对目录和用途说明，无需项目。
+- 也可选择项目分组，填写项目说明及项目内的多个日志目录。
 - 可重复添加 MySQL 库名、地址、端口、账号、隐藏输入的密码及 TLS 模式。
 - 已存在的 Linux 运行账号；该账号需有 clone 的目录遍历权限和业务日志读取权限。
 
-日志项目与数据库均可不添加，但至少配置一个实际日志目录或数据库。目录用途由维护者填写，不根据路径推断。脚本不会创建或修改其他项目的日志目录和权限，也不会创建数据库账号。
+项目分组和数据库均可不添加，但至少配置一个实际日志目录或数据库。日志与数据库独立配置，互相不要求关联。目录用途由维护者填写，不根据路径推断。脚本不会创建或修改其他项目的日志目录和权限，也不会创建数据库账号。
 
 依赖：Python 3.9+、已运行的 Supervisor，以及 Go 1.27.3（版本见 go.mod）。安装器使用 Debian/Ubuntu 常见的 `/etc/supervisor/conf.d/*.conf` 布局；其他发行版需先将这个目录配置到 Supervisor 的 include 中。
 
@@ -50,7 +51,15 @@ bash deploy/setup.sh --binary /absolute/path/server-inspector
 | `<clone>/runtime-logs/` | 本 MCP 服务自身的 Supervisor 输出 |
 | `/etc/supervisor/conf.d/mcp-server.conf` | 指向此 clone 的常驻服务配置 |
 
-重复运行默认保留现有 config.json 的内容和 token，运行账号默认取配置所有者；可选择另一个已有账号，配置随所选账号设为 0600。业务配置修改需手工编辑 config.json 后重跑。旧配置缺有效 HTTP token 或仍有样例值时会校验失败，需补充真实设置，不会默默覆盖已有 token。一个服务器使用全局 `mcp-server` Supervisor 程序名；安装到另一个 clone 会切换这个服务的目标，不创建第二个实例。
+重复运行默认保留现有 config.json 的内容和 token，运行账号默认取配置所有者；可选择另一个已有账号，配置随所选账号设为 0600。已有配置的日志可用下面的 add-log 追加；其他修改可手工编辑 config.json 后重跑。旧配置缺有效 HTTP token 或仍有样例值时会校验失败，需补充真实设置，不会默默覆盖已有 token。一个服务器使用全局 `mcp-server` Supervisor 程序名；安装到另一个 clone 会切换这个服务的目标，不创建第二个实例。
+
+新增一个日志目录时，在服务器此 clone 内运行：
+
+```sh
+bash deploy/setup.sh add-log
+```
+
+只询问 **别名、绝对目录、用途说明**，写入顶层 `logs`，无需项目或数据库。别名需要唯一，已有别名不会被覆盖。其他日志、项目、数据库和 token 保留，配置所有者保留并设为 0600；使用已有二进制校验候选配置后原子替换。如果本 clone 已安装 Supervisor 服务，会自动重启并检查认证 HTTP 健康；未安装则明确提示仅保存配置、需运行 setup 激活。校验失败不修改原配置；激活失败会明确提示配置已保存，需要排查服务后重启，不假报成功。
 
 仓库路径支持空格与 `%`，拒绝控制字符、`;`、`#`，防止 Supervisor 配置注入。服务健康只证明 MCP HTTP 就绪，不能证明数据库和业务日志权限均有效。
 
@@ -65,7 +74,7 @@ bash deploy/deploy.sh --host example.test -u deployer --repo /srv/server-inspect
 
 ## 配置项目、目录与数据库
 
-配置样例见 [config.example.json](config.example.json)。真实 config.json、个人客户端 profile、运行日志和构建产物均不应提交。
+独立目录使用顶层 `logs`，例如 `"logs":{"shared":{"root":"/srv/shared/logs","description":"公共服务运行与错误日志"}}`。项目分组是可选组织方式；配置样例见 [config.example.json](config.example.json)。真实 config.json、个人客户端 profile、运行日志和构建产物均不应提交。
 
 ```json
 {
