@@ -41,10 +41,11 @@ def ask(label, default='', secret=False):
 
 
 def confirm(label):
-    value = ask(label + ' (y/N)').lower()
-    if value not in ('', 'n', 'no', 'y', 'yes'):
-        raise SetupError('answer y or n')
-    return value in ('y', 'yes')
+    while True:
+        value = ask(label + ' (y/N)').strip().lower()
+        if value in ('', 'n', 'no', 'y', 'yes'):
+            return value in ('y', 'yes')
+        print('Please answer y or n.', file=sys.stderr)
 
 
 def name(value, label):
@@ -71,12 +72,22 @@ def account(username):
 
 
 def prompt_log(logs, reserved=()):
-    alias = name(ask('Directory alias'), 'directory alias')
-    if alias in logs or alias in reserved:
-        raise SetupError('directory alias is already configured; choose a distinct alias')
-    root = ask('Absolute directory path')
-    if not Path(root).is_absolute():
-        raise SetupError('directory path must be absolute')
+    while True:
+        value = ask('Directory alias (e.g. supervisor_conf; not a path)')
+        try:
+            alias = name(value, 'directory alias')
+        except SetupError:
+            print('Enter a single alias such as supervisor_conf; the absolute path is requested next.', file=sys.stderr)
+            continue
+        if alias in logs or alias in reserved:
+            print('This alias is already configured; enter a distinct alias.', file=sys.stderr)
+            continue
+        break
+    while True:
+        root = ask('Absolute directory path (e.g. /etc/supervisor/conf.d/)')
+        if Path(root).is_absolute():
+            break
+        print('Enter an absolute path beginning with /.', file=sys.stderr)
     logs[alias] = {'root': root, 'description': ask('What is this directory used for?')}
     return alias
 
@@ -154,7 +165,7 @@ def runtime_options(owner):
 
 
 def render_supervisor(repo, owner):
-    template = (repo / 'deploy/supervisor.conf').read_text()
+    template = (repo / 'deploy/supervisor.conf').read_text(encoding='utf-8')
     replacements = {'__APP_DIR__': supervisor_path(repo),
                     '__COMMAND__': supervisor_path(' '.join(shlex.quote(str(v)) for v in [repo / 'bin/server-inspector', '-config', repo / 'config.json', '-transport', 'http'])),
                     '__RUN_USER__': owner.pw_name,
@@ -165,7 +176,7 @@ def render_supervisor(repo, owner):
 
 
 def check_health(config_path):
-    settings = json.loads(config_path.read_text())['http']
+    settings = json.loads(config_path.read_text(encoding='utf-8'))['http']
     request = urllib.request.Request('http://' + (settings.get('listen') or '127.0.0.1:18080') + '/healthz', headers={'Authorization': 'Bearer ' + settings['token']})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for attempt in range(20):
@@ -221,7 +232,7 @@ def add_log(repo):
     if installed:
         service = configparser.ConfigParser()
         try:
-            service.read(service_file)
+            service.read(service_file, encoding='utf-8')
             if service.get('program:mcp-server', 'directory') != str(repo):
                 raise SetupError('mcp-server is installed for a different clone; use that clone or run setup here first')
         except configparser.Error:
@@ -354,6 +365,9 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except UnicodeError:
+        print('setup: invalid text encoding; use UTF-8 terminal input/configuration and rerun bash deploy/setup.sh (details withheld)', file=sys.stderr)
+        sys.exit(1)
     except (SetupError, OSError, ValueError, TypeError, AttributeError, KeyError, configparser.Error) as error:
         # OS exceptions can echo credential-bearing config/binary names or arbitrary subprocess text.
         print('setup: ' + (str(error) if isinstance(error, SetupError) else 'installation failed; check paths, permissions and configuration (details withheld)'), file=sys.stderr)

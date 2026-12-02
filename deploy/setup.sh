@@ -19,4 +19,5 @@ if [[ $(id -u) != 0 ]]; then
   command -v sudo >/dev/null || { printf '%s\n' 'setup: run as root, or install/configure sudo for this account.' >&2; exit 2; }
   exec sudo bash "$repo_root/deploy/setup.sh" "$@"
 fi
-exec python3 "$repo_root/deploy/setup.py" "$@"
+# Apply after sudo as well: inherited ASCII locales/PYTHONIOENCODING must not corrupt descriptions.
+exec env PYTHONUTF8=1 PYTHONIOENCODING=utf-8 python3 "$repo_root/deploy/setup.py" "$@"

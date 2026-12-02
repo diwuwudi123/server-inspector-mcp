@@ -11,6 +11,7 @@ import pwd
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -256,6 +257,43 @@ class SetupTests(unittest.TestCase):
         self.assertFalse(config['projects'])
         self.assertFalse(config['mysql']['databases'])
         self.assertEqual(setup.source_count(config), 1)
+
+    def test_wizard_retries_alias_path_and_confirmation_in_place(self):
+        replies = ['', '', 'y', '/etc/supervisor/conf.d/', 'supervisor_conf', 'relative/path', '/etc/supervisor/conf.d/',
+                   'supervisor 进程的配置文件', 'maybe', 'n', 'n', 'n']
+        with patch('sys.stdin', io.StringIO('\n'.join(replies) + '\n')), contextlib.redirect_stdout(self.output), contextlib.redirect_stderr(self.output):
+            config = setup.new_config()
+        self.assertEqual(config['logs']['supervisor_conf'], {'root': '/etc/supervisor/conf.d/', 'description': 'supervisor 进程的配置文件'})
+        self.assertIn('not a path', self.output.getvalue())
+        self.assertNotIn('maybe', self.output.getvalue())
+        existing = {'existing': {'root': '/srv/existing', 'description': 'Existing configuration'}}
+        with patch('sys.stdin', io.StringIO('existing\nnew_source\n/srv/new\nNew source\n')), contextlib.redirect_stdout(self.output), contextlib.redirect_stderr(self.output):
+            setup.prompt_log(existing)
+        self.assertEqual(existing['existing']['root'], '/srv/existing')
+        self.assertEqual(existing['new_source']['root'], '/srv/new')
+
+    def test_server_wrapper_keeps_chinese_description_under_ascii_locales(self):
+        shutil.copyfile(SOURCE / 'deploy/setup.sh', self.repo / 'deploy/setup.sh')
+        shutil.copyfile(SOURCE / 'deploy/setup.py', self.repo / 'deploy/setup.py')
+        tools = self.base / 'utf8-tools'
+        tools.mkdir()
+        code = "import json,runpy,sys; c=runpy.run_path(sys.argv[1])['new_config'](); json.dumps(c,ensure_ascii=False).encode('utf-8'); assert c['logs']['supervisor_conf']['description']==" + json.dumps('supervisor 进程的配置文件', ensure_ascii=True) + "; print('UTF8_SUCCESS')"
+        fake_python = '#!/bin/sh\nif [ "$1" = -c ]; then exec "$TEST_PYTHON" "$@"; fi\nexec "$TEST_PYTHON" -c ' + shlex.quote(code) + ' "$1"\n'
+        for command, body in {'uname': '#!/bin/sh\nprintf Linux\n', 'id': '#!/bin/sh\nprintf 0\n', 'python3': fake_python}.items():
+            target = tools / command
+            target.write_text(body)
+            target.chmod(0o755)
+        replies = ['','', 'y', 'supervisor_conf', '/etc/supervisor/conf.d/', 'supervisor 进程的配置文件', 'n', 'n', 'n']
+        for encoding in [None, 'ascii:strict']:
+            env = os.environ.copy()
+            env.update(PATH=str(tools) + ':' + env['PATH'], TEST_PYTHON=sys.executable, LC_ALL='C', PYTHONCOERCECLOCALE='0', PYTHONUTF8='0')
+            if encoding is None:
+                env.pop('PYTHONIOENCODING', None)
+            else:
+                env['PYTHONIOENCODING'] = encoding
+            result = subprocess.run(['bash', str(self.repo / 'deploy/setup.sh')], input=('\n'.join(replies)+'\n').encode('utf-8'), capture_output=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr.decode('ascii', errors='replace'))
+            self.assertIn(b'UTF8_SUCCESS', result.stdout)
 
     def test_health_checks_authentication_and_exact_service_identity(self):
         path = self.repo / 'config.json'
