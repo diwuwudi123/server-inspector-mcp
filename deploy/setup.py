@@ -71,13 +71,13 @@ def account(username):
 
 
 def prompt_log(logs, reserved=()):
-    alias = name(ask('Log directory alias'), 'log alias')
+    alias = name(ask('Directory alias'), 'directory alias')
     if alias in logs or alias in reserved:
-        raise SetupError('log alias is already configured; choose a distinct alias')
-    root = ask('Absolute log directory path')
+        raise SetupError('directory alias is already configured; choose a distinct alias')
+    root = ask('Absolute directory path')
     if not Path(root).is_absolute():
-        raise SetupError('log directory path must be absolute')
-    logs[alias] = {'root': root, 'description': ask('What is this log directory used for?')}
+        raise SetupError('directory path must be absolute')
+    logs[alias] = {'root': root, 'description': ask('What is this directory used for?')}
     return alias
 
 
@@ -85,18 +85,18 @@ def new_config():
     listen = ask('HTTP loopback listen address', '127.0.0.1:18080')
     token = ask('HTTP token (hidden; blank generates a random token)', secret=True) or secrets.token_urlsafe(32)
     config = {'http': {'listen': listen, 'token': token}, 'logs': {}, 'projects': {}, 'mysql': {'databases': {}}}
-    while confirm('Add an independent log directory (no project required)?'):
+    while confirm('Add an independent directory (no project required)?'):
         prompt_log(config['logs'])
-    while confirm('Add a project with log directories?'):
+    while confirm('Add a project with directories?'):
         project = name(ask('Project ID'), 'project')
         if project in config['projects']:
             raise SetupError('project ID is already configured')
         description = ask('Project purpose/description')
         logs = {}
-        while confirm('Add a log directory to this project?'):
+        while confirm('Add a directory to this project?'):
             prompt_log(logs, config['logs'])
         if not logs:
-            raise SetupError('a log project needs at least one directory')
+            raise SetupError('a directory group needs at least one directory')
         config['projects'][project] = {'description': description, 'logs': logs}
     while confirm('Add a MySQL database?'):
         database = name(ask('Actual database name'), 'database')
@@ -199,9 +199,9 @@ def add_log(repo):
     config_path = repo / 'config.json'
     binary = repo / 'bin/server-inspector'
     if config_path.is_symlink() or not config_path.is_file():
-        raise SetupError('add-log requires an existing regular clone/config.json; run setup first')
+        raise SetupError('add-dir requires an existing regular clone/config.json; run setup first')
     if (repo / 'bin').is_symlink() or binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
-        raise SetupError('add-log requires clone/bin/server-inspector; run setup first')
+        raise SetupError('add-dir requires clone/bin/server-inspector; run setup first')
     original = config_path.read_bytes()
     metadata = config_path.stat()
     try:
@@ -237,7 +237,7 @@ def add_log(repo):
         data = (json.dumps(config, ensure_ascii=False, indent=2) + '\n').encode()
         write_private_config(prepared, data, metadata.st_uid, metadata.st_gid)
         run_checked([str(binary), '-config', str(prepared), '-transport', 'http', '-check-config'],
-                    'Log configuration validation as runtime account', **runtime_options(owner))
+                    'File directory configuration validation as runtime account', **runtime_options(owner))
         if config_path.is_symlink() or config_path.read_bytes() != original:
             raise SetupError('config.json changed during add-log; no update was applied')
         os.replace(prepared, config_path)
@@ -245,10 +245,10 @@ def add_log(repo):
         try:
             restart_service(config_path)
         except SetupError:
-            raise SetupError('log configuration saved, but service activation failed; inspect runtime-logs and rerun setup or restart mcp-server') from None
-        print('Log directory added; mcp-server RUNNING; authenticated HTTP health check passed.')
+            raise SetupError('directory configuration saved, but service activation failed; inspect runtime-logs and rerun setup or restart mcp-server') from None
+        print('Directory added; mcp-server RUNNING; authenticated HTTP health check passed.')
     else:
-        print('Log directory added to config.json; service is not installed. Run bash deploy/setup.sh to activate it.')
+        print('Directory added to config.json; service is not installed. Run bash deploy/setup.sh to activate it.')
     print('Source alias: ' + alias)
 
 
@@ -284,8 +284,8 @@ def install(repo, supplied_binary=None):
         config = new_config()
         default_user = os.environ.get('SUDO_USER') or pwd.getpwuid(os.getuid()).pw_name
     if not isinstance(config, dict) or not source_count(config):
-        raise SetupError('configure at least one log directory or MySQL database')
-    owner = account(ask('Existing Linux runtime account (needs access to configured logs)', default_user))
+        raise SetupError('configure at least one directory or MySQL database')
+    owner = account(ask('Existing Linux runtime account (needs access to configured directories)', default_user))
     template = render_supervisor(repo, owner)
     with tempfile.TemporaryDirectory(prefix='.setup.', dir=repo) as temporary:
         stage = Path(temporary)
@@ -337,15 +337,15 @@ def install(repo, supplied_binary=None):
 
 def main():
     parser = argparse.ArgumentParser(description='Install and start this clone on the current Linux server.')
-    parser.add_argument('action', nargs='?', choices=['install', 'add-log'], default='install', help='install (default), or add one independent log directory to existing config')
+    parser.add_argument('action', nargs='?', choices=['install', 'add-dir', 'add-log'], default='install', help='install (default), or add one independent file directory to existing config')
     parser.add_argument('--binary', help='existing executable server-inspector binary; skips Go build')
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SetupError('run with sudo bash deploy/setup.sh')
     repo = Path(__file__).resolve().parent.parent
-    if args.action == 'add-log':
+    if args.action in ('add-dir', 'add-log'):
         if args.binary:
-            raise SetupError('add-log uses the existing installed binary; omit --binary')
+            raise SetupError('add-dir uses the existing installed binary; omit --binary')
         add_log(repo)
     else:
         install(repo, args.binary)

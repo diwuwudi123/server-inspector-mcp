@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -104,11 +105,11 @@ func TestClientErrorsDoNotBecomeEmptySuccess(t *testing.T) {
 }
 
 func TestClientLogErrorDiagnostics(t *testing.T) {
-	for _, message := range []string{"source is ambiguous; specify project", "project not allowed", "log root unavailable", "log root unavailable: permission denied", "log file unavailable: not found", "log directory unavailable: not a directory", "log file unavailable: permission denied; token=secret-value"} {
+	for _, message := range []string{"source is ambiguous; specify project", "project not allowed", "root unavailable", "root unavailable: permission denied", "file unavailable: not found", "directory unavailable: not a directory", "file unavailable: permission denied; token=secret-value"} {
 		t.Run(message, func(t *testing.T) {
 			srv, _, _ := clientTestServer(t, &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: message}}}, false)
 			var out bytes.Buffer
-			err := run(context.Background(), clientTestArgs(srv, "log", "--source", "app", "--file", "app.log", "--match", "x"), &out)
+			err := run(context.Background(), clientTestArgs(srv, "file", "--source", "app", "--file", "app.log", "--match", "x"), &out)
 			if err == nil || out.Len() != 0 {
 				t.Fatalf("tool failure became success: %v", err)
 			}
@@ -170,9 +171,9 @@ func TestClientOutputFileIsCompletePrivateAndExclusive(t *testing.T) {
 }
 
 func TestClientLogSummaryPreservesCoverage(t *testing.T) {
-	payload := map[string]any{"lines": []string{"MATCH first", "MATCH second"}, "start_offset": 4096, "end_offset": 9000, "truncated": true}
+	payload := map[string]any{"mode": "match", "lines": []string{"MATCH first", "MATCH second"}, "start_offset": 4096, "end_offset": 9000, "truncated": true}
 	srv, _, calls := clientTestServer(t, clientTestResult(t, payload), false)
-	got := clientTestRun(t, clientTestArgs(srv, "log", "--source", "app", "--file", "sub/app.log", "--match", "MATCH", "--limit", "2", "--summary"))
+	got := clientTestRun(t, clientTestArgs(srv, "file", "--source", "app", "--file", "sub/app.log", "--match", "MATCH", "--max-lines", "2", "--summary"))
 	if got["line_count"] != float64(2) || got["start_offset"] != float64(4096) || got["end_offset"] != float64(9000) || got["truncated"] != true || got["preview"] != nil {
 		t.Fatalf("log summary lost scan coverage: %#v", got)
 	}
@@ -231,7 +232,7 @@ func TestClientHelpNeedsNoConnectionOrProfile(t *testing.T) {
 		if out.Len() == 0 || out.Len() > 8192 {
 			t.Fatalf("help should be concise: %d bytes", out.Len())
 		}
-		for _, text := range []string{"db", "log", "--url", "--profile", "--token-env"} {
+		for _, text := range []string{"db", "file", "--url", "--profile", "--token-env"} {
 			if !strings.Contains(out.String(), text) {
 				t.Fatalf("help missing %q: %s", text, &out)
 			}
@@ -275,7 +276,7 @@ func clientTestServer(t *testing.T, result *mcp.CallToolResult, wait bool) (*htt
 	t.Setenv("TEST_TOKEN", clientTestToken)
 	server := mcp.NewServer(&mcp.Implementation{Name: "script-test", Version: "1"}, nil)
 	calls := make(chan map[string]any, 20)
-	for _, name := range []string{"table_query", "log_search", "table_schema", "log_sources"} {
+	for _, name := range []string{"table_query", "file_read", "table_schema", "file_sources"} {
 		server.AddTool(&mcp.Tool{Name: name, InputSchema: map[string]any{"type": "object", "additionalProperties": true}}, func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			var args map[string]any
 			if err := json.Unmarshal(request.Params.Arguments, &args); err != nil {
@@ -326,8 +327,8 @@ func TestClientProjectLogDiscoveryKeepsDescriptions(t *testing.T) {
 }
 
 func TestClientProjectLogQuery(t *testing.T) {
-	srv, _, calls := clientTestServer(t, clientTestResult(t, map[string]any{"lines": []string{"MATCH"}, "start_offset": 0, "end_offset": 6, "truncated": false}), false)
-	got := clientTestRun(t, clientTestArgs(srv, "log", "--project", "alpha", "--source", "api", "--file", "app.log", "--match", "MATCH", "--summary"))
+	srv, _, calls := clientTestServer(t, clientTestResult(t, map[string]any{"mode": "match", "lines": []string{"MATCH"}, "start_offset": 0, "end_offset": 6, "truncated": false}), false)
+	got := clientTestRun(t, clientTestArgs(srv, "file", "--project", "alpha", "--source", "api", "--file", "app.log", "--match", "MATCH", "--summary"))
 	args := <-calls
 	if args["project"] != "alpha" || args["source"] != "api" || got["project"] != "alpha" || got["source"] != "api" {
 		t.Fatalf("project/source lost: args=%#v result=%#v", args, got)
@@ -335,5 +336,79 @@ func TestClientProjectLogQuery(t *testing.T) {
 	var out bytes.Buffer
 	if err := run(context.Background(), clientTestArgs(srv, "schema", "--project", "alpha"), &out); err == nil || out.Len() != 0 {
 		t.Fatal("project silently ignored for non-log tool")
+	}
+}
+
+func TestClientFilePagesExposeResumablePreviewAndFullData(t *testing.T) {
+	for _, encoding := range []string{"utf-8", "base64"} {
+		t.Run(encoding, func(t *testing.T) {
+			raw := []byte(strings.Repeat("中文🙂 setting=value\n", 80))
+			content := string(raw)
+			if encoding == "base64" {
+				content = base64.StdEncoding.EncodeToString(raw)
+			}
+			payload := map[string]any{"mode": "read", "encoding": encoding, "content": content, "offset": 10, "next_offset": 10 + len(raw), "bytes_read": len(raw), "size": 20000, "eof": false}
+			srv, _, calls := clientTestServer(t, clientTestResult(t, payload), false)
+			args := clientTestArgs(srv, "file", "--source", "settings", "--file", "app.conf", "--offset", "10", "--limit", "8192", "--encoding", encoding)
+			got := clientTestRun(t, args)
+			if got["output_truncated"] != true || got["next_offset"] != float64(10+len(raw)) || got["eof"] != false {
+				t.Fatalf("lost complete page evidence: %#v", got)
+			}
+			preview := got["content"].(map[string]any)["preview"].(string)
+			shown := []byte(preview)
+			if encoding == "base64" {
+				var err error
+				shown, err = base64.StdEncoding.DecodeString(preview)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got["preview_next_offset"] != float64(10+len(shown)) || got["omitted_raw_bytes"] != float64(len(raw)-len(shown)) || !bytes.HasPrefix(raw, shown) {
+				t.Fatalf("preview would lose unread bytes: %#v", got)
+			}
+			call := <-calls
+			if call["offset"] != float64(10) || call["encoding"] != encoding || call["limit"] != float64(8192) {
+				t.Fatalf("wrong page arguments: %#v", call)
+			}
+			var full bytes.Buffer
+			if err := run(context.Background(), append(args, "--full"), &full); err != nil {
+				t.Fatal(err)
+			}
+			var out map[string]any
+			if err := json.Unmarshal(full.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+			if out["data"].(map[string]any)["content"] != content {
+				t.Fatal("full file page changed")
+			}
+			path := filepath.Join(t.TempDir(), "page.json")
+			clientTestRun(t, append(args, "--output", path))
+			saved, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(saved, &out); err != nil {
+				t.Fatal(err)
+			}
+			if out["data"].(map[string]any)["content"] != content {
+				t.Fatal("saved file page changed")
+			}
+		})
+	}
+}
+
+func TestClientFileMatchAndReadModesCannotBeMixed(t *testing.T) {
+	srv, requests, _ := clientTestServer(t, clientTestResult(t, map[string]any{"mode": "match", "lines": []string{}, "start_offset": 0, "end_offset": 0, "truncated": false}), false)
+	args := clientTestArgs(srv, "file", "--source", "settings", "--file", "app.conf", "--match", "ERROR")
+	for _, flags := range [][]string{{"--offset", "0"}, {"--limit", "8"}, {"--encoding", "utf-8"}} {
+		before := requests.Load()
+		var out bytes.Buffer
+		if err := run(context.Background(), append(append([]string{}, args...), flags...), &out); err == nil || out.Len() != 0 || requests.Load() != before {
+			t.Fatal("mixed file modes reached network")
+		}
+	}
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"log", "--source", "settings", "--file", "app.conf", "--match", "ERROR"}, &out); err == nil || out.Len() != 0 {
+		t.Fatal("removed log command still accepted")
 	}
 }

@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -45,12 +47,13 @@ func (s *listFlag) String() string     { return strings.Join(*s, ",") }
 func (s *listFlag) Set(v string) error { *s = append(*s, v); return nil }
 
 type options struct {
-	Command, Database, Table, Columns, Project, Source, File, Match, Directory, GroupBy, Output, Tool string
-	Limit, Preview                                                                                    int
-	Summary, Full                                                                                     bool
-	Timeout                                                                                           time.Duration
-	Profile                                                                                           profile
-	Arguments                                                                                         map[string]any
+	Command, Database, Table, Columns, Project, Source, File, Match, Directory, GroupBy, Output, Tool, Encoding string
+	Limit, Preview, MaxLines                                                                                    int
+	Offset                                                                                                      int64
+	Summary, Full                                                                                               bool
+	Timeout                                                                                                     time.Duration
+	Profile                                                                                                     profile
+	Arguments                                                                                                   map[string]any
 }
 
 func names(s string) []string {
@@ -89,14 +92,14 @@ func resolvePath(s, base string) (string, error) {
 func parseOptions(args []string) (options, error) {
 	var o options
 	if len(args) == 0 {
-		return o, fmt.Errorf("usage: inspect {db|log|schema|sources} [options]")
+		return o, fmt.Errorf("usage: inspect {db|file|schema|sources} [options]")
 	}
 	o.Command = args[0]
 	if o.Command == "sql" {
 		return o, fmt.Errorf("arbitrary SQL is not supported by this MCP service")
 	}
-	if o.Command != "db" && o.Command != "log" && o.Command != "schema" && o.Command != "sources" {
-		return o, fmt.Errorf("expected db, log, schema, or sources")
+	if o.Command != "db" && o.Command != "file" && o.Command != "schema" && o.Command != "sources" {
+		return o, fmt.Errorf("expected db, file, schema, or sources")
 	}
 	f := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
@@ -118,12 +121,19 @@ func parseOptions(args []string) (options, error) {
 	f.StringVar(&o.Table, "table", "", "table")
 	f.StringVar(&o.Columns, "columns", "", "comma separated columns")
 	f.Var(&filters, "filter", "column=value")
-	f.StringVar(&o.Project, "project", "", "project containing the log source")
+	f.StringVar(&o.Project, "project", "", "project containing the source")
 	f.StringVar(&o.Source, "source", "", "source")
 	f.StringVar(&o.File, "file", "", "relative file")
 	f.StringVar(&o.Match, "match", "", "literal match")
 	f.StringVar(&o.Directory, "directory", "", "relative directory")
-	f.IntVar(&o.Limit, "limit", 200, "row/line cap")
+	defaultLimit := 200
+	if o.Command == "file" {
+		defaultLimit = 8192
+	}
+	f.IntVar(&o.Limit, "limit", defaultLimit, "db row cap or file byte cap")
+	f.Int64Var(&o.Offset, "offset", 0, "raw byte offset for file reads")
+	f.StringVar(&o.Encoding, "encoding", "utf-8", "file encoding: utf-8 or base64")
+	f.IntVar(&o.MaxLines, "max-lines", 50, "matched line cap with file --match")
 	f.IntVar(&o.Preview, "preview", 5, "preview count")
 	f.BoolVar(&o.Summary, "summary", false, "summary only")
 	f.StringVar(&o.GroupBy, "group-by", "", "group fields")
@@ -141,7 +151,9 @@ func parseOptions(args []string) (options, error) {
 		return o, fmt.Errorf("unexpected positional arguments")
 	}
 	sqlSet := false
+	explicit := map[string]bool{}
 	f.Visit(func(v *flag.Flag) {
+		explicit[v.Name] = true
 		if v.Name == "sql" {
 			sqlSet = true
 		}
@@ -149,9 +161,16 @@ func parseOptions(args []string) (options, error) {
 	if sqlSet {
 		return o, fmt.Errorf("arbitrary SQL is not supported by this MCP service")
 	}
-	if o.Limit < 1 || o.Limit > 200 || o.Preview < 0 || o.Preview > 200 || o.Timeout <= 0 {
-		return o, fmt.Errorf("limit must be 1..200, preview 0..200, timeout positive")
+	if o.Preview < 0 || o.Preview > 200 || o.Timeout <= 0 {
+		return o, fmt.Errorf("preview must be 0..200 and timeout positive")
 	}
+	if o.Command != "file" && (o.Limit < 1 || o.Limit > 200) {
+		return o, fmt.Errorf("limit must be 1..200")
+	}
+	if o.Command != "file" && (explicit["offset"] || explicit["encoding"] || explicit["max-lines"]) {
+		return o, fmt.Errorf("offset/encoding/max-lines require file")
+	}
+
 	if o.Full && (o.Summary || o.GroupBy != "" || o.Output != "") {
 		return o, fmt.Errorf("--full cannot be combined with summary/group-by/output")
 	}
@@ -161,8 +180,8 @@ func parseOptions(args []string) (options, error) {
 	if o.Command != "db" && (o.Columns != "" || len(filters) > 0 || o.GroupBy != "") {
 		return o, fmt.Errorf("columns/filter/group-by require db")
 	}
-	if o.Project != "" && (o.Command != "log" && o.Command != "sources") {
-		return o, fmt.Errorf("project requires log or sources")
+	if o.Project != "" && (o.Command != "file" && o.Command != "sources") {
+		return o, fmt.Errorf("project requires file or sources")
 	}
 	if o.Project != "" && (!validName(o.Project) || strings.Contains(o.Project, "/") || !fs.ValidPath(o.Project) || o.Project == ".") {
 		return o, fmt.Errorf("project must be a single name")
@@ -197,12 +216,42 @@ func parseOptions(args []string) (options, error) {
 		}
 		o.Tool = "table_query"
 		o.Arguments = map[string]any{"database": o.Database, "table": o.Table, "columns": cols, "filters": values, "limit": o.Limit}
-	case "log":
-		if !validName(o.Source) || o.File == "." || !fs.ValidPath(o.File) || len(o.Match) < 1 || len(o.Match) > 256 || !utf8.ValidString(o.Match) {
-			return o, fmt.Errorf("log requires source, confined relative file, and a 1..256-byte UTF-8 match")
+	case "file":
+		if !validName(o.Source) || o.File == "." || !fs.ValidPath(o.File) {
+			return o, fmt.Errorf("file requires source and confined relative file")
 		}
-		o.Tool = "log_search"
-		o.Arguments = map[string]any{"source": o.Source, "file": o.File, "match": o.Match, "limit": o.Limit}
+		o.Tool = "file_read"
+		o.Arguments = map[string]any{"source": o.Source, "file": o.File}
+		if explicit["match"] {
+			if len(o.Match) < 1 || len(o.Match) > 256 || !utf8.ValidString(o.Match) {
+				return o, fmt.Errorf("match must be 1..256 UTF-8 bytes")
+			}
+			if explicit["offset"] || explicit["limit"] || explicit["encoding"] {
+				return o, fmt.Errorf("--match uses --max-lines; omit --offset, byte --limit and --encoding")
+			}
+			if o.MaxLines < 1 || o.MaxLines > 200 {
+				return o, fmt.Errorf("max-lines must be 1..200")
+			}
+			o.Arguments["match"] = o.Match
+			o.Arguments["max_lines"] = o.MaxLines
+		} else {
+			if explicit["max-lines"] {
+				return o, fmt.Errorf("max-lines requires match")
+			}
+			minimum := 4
+			if o.Encoding == "base64" {
+				minimum = 1
+			} else if o.Encoding != "utf-8" {
+				return o, fmt.Errorf("encoding must be utf-8 or base64")
+			}
+			if o.Offset < 0 || o.Limit < minimum || o.Limit > 16384 {
+				return o, fmt.Errorf("offset must be nonnegative; file byte limit 4..16384 for utf-8 or 1..16384 for base64")
+			}
+			o.Arguments["offset"] = o.Offset
+			o.Arguments["limit"] = o.Limit
+			o.Arguments["encoding"] = o.Encoding
+		}
+
 	case "schema":
 		o.Tool = "table_schema"
 		o.Arguments = map[string]any{}
@@ -216,7 +265,7 @@ func parseOptions(args []string) (options, error) {
 		if o.Directory != "" && o.Directory != "." && !fs.ValidPath(o.Directory) {
 			return o, fmt.Errorf("directory must be relative and confined")
 		}
-		o.Tool = "log_sources"
+		o.Tool = "file_sources"
 		o.Arguments = map[string]any{}
 		if o.Source != "" {
 			o.Arguments["source"] = o.Source
@@ -238,10 +287,10 @@ func parseOptions(args []string) (options, error) {
 			return o, fmt.Errorf("output path already exists or is inaccessible")
 		}
 	}
-	explicit := path != ""
+	profileExplicit := path != ""
 	if path == "" {
 		path = os.Getenv("SERVER_DATA_AUDIT_PROFILE")
-		explicit = path != ""
+		profileExplicit = path != ""
 	}
 	if path == "" {
 		path = os.Getenv("INSPECT_PROFILE_DEFAULT")
@@ -254,7 +303,7 @@ func parseOptions(args []string) (options, error) {
 		}
 		b, e := os.ReadFile(resolved)
 		if e != nil {
-			if explicit || !os.IsNotExist(e) {
+			if profileExplicit || !os.IsNotExist(e) {
 				return o, fmt.Errorf("cannot read connection profile")
 			}
 		} else {
@@ -447,7 +496,7 @@ func safeLogError(message string) bool {
 		return true
 	}
 	for _, resource := range []string{"root", "directory", "file"} {
-		base := "log " + resource + " unavailable"
+		base := resource + " unavailable"
 		if message == base {
 			return true
 		} // Compatibility with deployed older servers.
@@ -456,6 +505,10 @@ func safeLogError(message string) bool {
 				return true
 			}
 		}
+	}
+	switch message {
+	case "file read failed", "invalid UTF-8 or offset is not a character boundary; use next_offset or encoding=base64 without match", "offset exceeds file size", "regular file required", "source/file not allowed", "match mode uses max_lines; omit offset, byte limit and encoding", "max_lines requires match", "encoding must be utf-8 or base64":
+		return true
 	}
 	return false
 }
@@ -605,19 +658,74 @@ func envelope(o options, data any, n int) (map[string]any, error) {
 		} else if !o.Full && o.Output == "" {
 			r["preview"] = compact(rows, n, s)
 		}
-	case "log":
+	case "file":
 		m, ok := data.(map[string]any)
 		if !ok {
-			return nil, fmt.Errorf("log result is not an object")
+			return nil, fmt.Errorf("file result is not an object")
 		}
+		r["source"] = o.Source
+		r["file"] = o.File
+		if o.Project != "" {
+			r["project"] = o.Project
+		}
+		if o.Match == "" {
+			if m["mode"] != "read" {
+				return nil, fmt.Errorf("file result is not read mode")
+			}
+			for _, key := range []string{"mode", "encoding", "offset", "next_offset", "bytes_read", "size", "eof"} {
+				value, ok := m[key]
+				if !ok {
+					return nil, fmt.Errorf("file result missing pagination metadata")
+				}
+				r[key] = value
+			}
+			content, ok := m["content"].(string)
+			if !ok {
+				return nil, fmt.Errorf("file result has no content")
+			}
+			if !o.Summary && !o.Full && o.Output == "" {
+				preview := compact(content, n, s)
+				r["content"] = preview
+				if shortened, ok := preview.(map[string]any); ok {
+					shown := shortened["preview"].(string)
+					shownBytes := len(shown)
+					totalBytes := len(content)
+					if m["encoding"] == "base64" {
+						raw, err := base64.StdEncoding.DecodeString(shown)
+						if err != nil {
+							return nil, fmt.Errorf("invalid base64 file preview")
+						}
+						shownBytes = len(raw)
+						raw, err = base64.StdEncoding.DecodeString(content)
+						if err != nil {
+							return nil, fmt.Errorf("invalid base64 file content")
+						}
+						totalBytes = len(raw)
+					} else if m["encoding"] != "utf-8" {
+						return nil, fmt.Errorf("unknown file encoding")
+					}
+					offset, err := strconv.ParseInt(fmt.Sprint(m["offset"]), 10, 64)
+					if err != nil {
+						return nil, fmt.Errorf("invalid file offset")
+					}
+					r["preview_next_offset"] = offset + int64(shownBytes)
+					r["omitted_raw_bytes"] = totalBytes - shownBytes
+				}
+			}
+			break
+		}
+		if m["mode"] != "match" {
+			return nil, fmt.Errorf("file result is not match mode")
+		}
+		r["mode"] = "match"
 		lines, ok := m["lines"].([]any)
 		if !ok {
-			return nil, fmt.Errorf("log result has no lines array")
+			return nil, fmt.Errorf("match result has no lines array")
 		}
 		for _, k := range []string{"start_offset", "end_offset", "truncated"} {
 			x, ok := m[k]
 			if !ok {
-				return nil, fmt.Errorf("log result missing evidence metadata")
+				return nil, fmt.Errorf("match result missing evidence metadata")
 			}
 			r[k] = x
 		}
@@ -699,7 +807,8 @@ func writeOutput(o options, data any) error {
 
 const usageText = `Usage:
   inspect db --database DB --table TABLE --columns a,b [--filter column=value] [--limit 200]
-  inspect log [--project PROJECT] --source ALIAS --file relative/path.log --match TEXT [--limit 200]
+  inspect file [--project PROJECT] --source ALIAS --file relative/path [--offset 0] [--limit 8192] [--encoding utf-8|base64]
+  inspect file [--project PROJECT] --source ALIAS --file relative/path --match TEXT [--max-lines 50]
   inspect schema [--database DB] [--table TABLE]
   inspect sources [--project PROJECT] [--source ALIAS] [--directory relative/subdir]
 Output: --preview N (default 5), --summary [--group-by a,b], --full,
@@ -710,7 +819,9 @@ Connect: --profile FILE, or --url URL --token-env NAME / --token-file FILE;
 Other: --timeout 20s. Connection/output flags follow the command.
 Default stdout <=8192 bytes; --full <=65536. Omissions are marked.
 Counts describe this query; reaching --limit makes the total unknown.
-No arbitrary SQL, COUNT, or server-side pagination is supported.
+File pages use raw byte offsets; match scans only the last 256 KiB.
+A shortened content preview provides preview_next_offset; use --full/--output for the full page.
+No arbitrary SQL, COUNT, or database pagination is supported.
 `
 
 func run(ctx context.Context, args []string, stdout io.Writer) error {
@@ -747,7 +858,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		found = found || t.Name == o.Tool
 	}
 	if !found {
-		return fmt.Errorf("requested MCP tool unavailable")
+		return fmt.Errorf("requested MCP tool %s unavailable; server upgrade required", o.Tool)
 	}
 	response, e := session.CallTool(ctx, &mcp.CallToolParams{Name: o.Tool, Arguments: o.Arguments})
 	if e != nil {

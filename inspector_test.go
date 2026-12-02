@@ -45,9 +45,9 @@ func TestLogBoundaries(t *testing.T) {
 func TestLogAccessDiagnostics(t *testing.T) {
 	dir := t.TempDir()
 	for _, tc := range []struct{ name, root, want string }{
-		{"missing", filepath.Join(dir, "missing"), "log directory unavailable: not found"},
-		{"not_directory", filepath.Join(dir, "plain"), "log directory unavailable: not a directory"},
-		{"denied", filepath.Join(dir, "denied"), "log directory unavailable: permission denied"},
+		{"missing", filepath.Join(dir, "missing"), "directory unavailable: not found"},
+		{"not_directory", filepath.Join(dir, "plain"), "directory unavailable: not a directory"},
+		{"denied", filepath.Join(dir, "denied"), "directory unavailable: permission denied"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.name == "not_directory" {
@@ -78,7 +78,7 @@ func TestLogAccessDiagnostics(t *testing.T) {
 	}
 	c := Config{Logs: map[string]LogSource{"app": {Root: dir}}}
 	_, err := searchLog(context.Background(), c, LogInput{Source: "app", File: "missing.log", Match: "x"})
-	if err == nil || err.Error() != "log file unavailable: not found" {
+	if err == nil || err.Error() != "file unavailable: not found" {
 		t.Fatalf("file diagnostic=%v", err)
 	}
 }
@@ -126,7 +126,7 @@ func TestLogWindowAlignmentAndEncodedBudget(t *testing.T) {
 func TestMCPRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	s := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
-	add(s, "log_sources", "test", make(chan struct{}, 1), func(context.Context, struct{}) (map[string][]string, error) {
+	add(s, "file_sources", "test", make(chan struct{}, 1), func(context.Context, struct{}) (map[string][]string, error) {
 		return map[string][]string{"app": {"app.log"}}, nil
 	})
 	a, b := mcp.NewInMemoryTransports()
@@ -145,7 +145,7 @@ func TestMCPRoundTrip(t *testing.T) {
 	if e != nil || len(tools.Tools) != 1 {
 		t.Fatalf("%v %v", tools, e)
 	}
-	result, e := cs.CallTool(ctx, &mcp.CallToolParams{Name: "log_sources", Arguments: map[string]any{}})
+	result, e := cs.CallTool(ctx, &mcp.CallToolParams{Name: "file_sources", Arguments: map[string]any{}})
 	if e != nil || result.IsError {
 		t.Fatalf("%v %v", result, e)
 	}

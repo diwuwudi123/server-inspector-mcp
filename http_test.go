@@ -21,7 +21,7 @@ func TestHTTPStreamableSDKRoundTrip(t *testing.T) {
 	defer cancel()
 	server := mcp.NewServer(&mcp.Implementation{Name: "http-test", Version: "1"}, nil)
 	var calls atomic.Int32
-	add(server, "log_sources", "test discovery", make(chan struct{}, 1), func(context.Context, struct{}) (map[string][]string, error) {
+	add(server, "file_sources", "test discovery", make(chan struct{}, 1), func(context.Context, struct{}) (map[string][]string, error) {
 		calls.Add(1)
 		return map[string][]string{"app": {"app.log"}}, nil
 	})
@@ -36,10 +36,10 @@ func TestHTTPStreamableSDKRoundTrip(t *testing.T) {
 	}
 	defer session.Close()
 	tools, err := session.ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 1 || tools.Tools[0].Name != "log_sources" {
+	if err != nil || len(tools.Tools) != 1 || tools.Tools[0].Name != "file_sources" {
 		t.Fatalf("list tools: %#v, %v", tools, err)
 	}
-	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "log_sources", Arguments: map[string]any{}})
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "file_sources", Arguments: map[string]any{}})
 	if err != nil || result == nil || result.IsError || calls.Load() != 1 {
 		t.Fatalf("call tool: %#v, %v, handler calls=%d", result, err, calls.Load())
 	}

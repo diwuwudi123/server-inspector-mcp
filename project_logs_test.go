@@ -105,10 +105,8 @@ func TestProjectLogMCPDiscoveryAndRead(t *testing.T) {
 	ctx := context.Background()
 	server := mcp.NewServer(&mcp.Implementation{Name: "project-log-test", Version: "1"}, nil)
 	slots := make(chan struct{}, 4)
-	add(server, "log_sources", "discover", slots, func(ctx context.Context, in LogSourcesInput) (map[string]LogSourceInfo, error) {
-		return logSources(ctx, c, in)
-	})
-	add(server, "log_search", "search", slots, func(ctx context.Context, in LogInput) (LogResult, error) { return searchLog(ctx, c, in) })
+	addFileTools(server, c, slots)
+
 	a, b := mcp.NewInMemoryTransports()
 	ss, err := server.Connect(ctx, a, nil)
 	if err != nil {
@@ -121,7 +119,7 @@ func TestProjectLogMCPDiscoveryAndRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cs.Close()
-	result, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "log_sources", Arguments: map[string]any{"project": "alpha"}})
+	result, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "file_sources", Arguments: map[string]any{"project": "alpha"}})
 	if err != nil || result.IsError {
 		t.Fatalf("MCP discovery failed: %#v %v", result, err)
 	}
@@ -133,7 +131,7 @@ func TestProjectLogMCPDiscoveryAndRead(t *testing.T) {
 	if api.Project != "alpha" || api.Source != "api" || api.Description != "API requests and errors" || api.ProjectDescription != "Example project" || api.Root != root || len(api.Files) != 1 || api.Files[0] != "api.log" {
 		t.Fatalf("MCP discovery lost explanation or mapping: %#v", api)
 	}
-	result, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "log_search", Arguments: map[string]any{"project": api.Project, "source": api.Source, "file": api.Files[0], "match": "MATCH"}})
+	result, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "file_read", Arguments: map[string]any{"project": api.Project, "source": api.Source, "file": api.Files[0], "match": "MATCH"}})
 	if err != nil || result.IsError {
 		t.Fatalf("MCP project read failed: %#v %v", result, err)
 	}

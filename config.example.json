@@ -3,6 +3,12 @@
     "listen": "127.0.0.1:18080",
     "token": "REPLACE_WITH_RANDOM_HTTP_TOKEN"
   },
+  "logs": {
+    "shared": {
+      "root": "/srv/example/shared",
+      "description": "配置、文档与其他普通文件"
+    }
+  },
   "projects": {
     "example_app": {
       "description": "示例应用，用于演示一个项目配置多个日志目录",

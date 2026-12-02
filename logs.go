@@ -25,6 +25,7 @@ type LogInput struct {
 	Limit   int    `json:"limit,omitempty"`
 }
 type LogResult struct {
+	Mode        string   `json:"mode"`
 	Lines       []string `json:"lines"`
 	StartOffset int64    `json:"start_offset"`
 	EndOffset   int64    `json:"end_offset"`
@@ -128,7 +129,7 @@ func logAccessError(resource string, err error) error {
 	case errors.Is(err, syscall.ENOTDIR) || notDirectory:
 		reason = "not a directory"
 	}
-	return fmt.Errorf("log %s unavailable: %s", resource, reason)
+	return fmt.Errorf("%s unavailable: %s", resource, reason)
 }
 
 // Discover one bounded directory level without following paths outside the configured root.
@@ -222,22 +223,7 @@ func readLogDirectory(rootPath, directory string) ([]os.DirEntry, error) {
 }
 
 func searchLog(ctx context.Context, c Config, in LogInput) (LogResult, error) {
-	out := LogResult{Lines: []string{}}
-	sources, err := selectLogSources(c, in.Project, in.Source)
-	if err != nil {
-		return out, err
-	}
-	if in.Source == "" {
-		return out, fmt.Errorf("source/file not allowed")
-	}
-	var s LogSource
-	for _, source := range sources {
-		s = source.LogSource
-	}
-	if !validLogPath(in.File) || (len(s.Files) > 0 && !slices.Contains(s.Files, in.File)) {
-		return out, fmt.Errorf("source/file not allowed")
-	}
-
+	out := LogResult{Mode: "match", Lines: []string{}}
 	if len(in.Match) == 0 || len(in.Match) > 256 || !utf8.ValidString(in.Match) {
 		return out, fmt.Errorf("match must be 1..256 UTF-8 bytes")
 	}
@@ -245,36 +231,27 @@ func searchLog(ctx context.Context, c Config, in LogInput) (LogResult, error) {
 		in.Limit = 50
 	}
 	if in.Limit < 1 || in.Limit > 200 {
-		return out, fmt.Errorf("limit must be 1..200")
+		return out, fmt.Errorf("max_lines must be 1..200")
 	}
-	// os.Root confines path resolution even across symlinks and rename races.
-	root, e := os.OpenRoot(s.Root)
+	f, st, e := openAllowedFile(c, in.Project, in.Source, in.File)
 	if e != nil {
-		return out, logAccessError("root", e)
-	}
-	defer root.Close()
-	f, e := root.OpenFile(in.File, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if e != nil {
-		return out, logAccessError("file", e)
+		return out, e
 	}
 	defer f.Close()
-	st, e := f.Stat()
-	if e != nil || !st.Mode().IsRegular() {
-		return out, fmt.Errorf("regular file required")
-	}
+
 	out.EndOffset = st.Size()
 	out.StartOffset = max(int64(0), st.Size()-scanBytes)
 	out.Truncated = out.StartOffset > 0
 	b := make([]byte, st.Size()-out.StartOffset)
 	n, e := f.ReadAt(b, out.StartOffset)
 	if e != nil && e != io.EOF {
-		return out, fmt.Errorf("log read failed")
+		return out, fmt.Errorf("file read failed")
 	}
 	b = b[:n]
 	if out.StartOffset > 0 {
 		var previous [1]byte
 		if _, e := f.ReadAt(previous[:], out.StartOffset-1); e != nil {
-			return out, fmt.Errorf("log read failed")
+			return out, fmt.Errorf("file read failed")
 		}
 		if previous[0] != '\n' {
 			if i := strings.IndexByte(string(b), '\n'); i >= 0 {
@@ -283,6 +260,9 @@ func searchLog(ctx context.Context, c Config, in LogInput) (LogResult, error) {
 				b = nil
 			}
 		}
+	}
+	if !utf8.Valid(b) {
+		return out, fmt.Errorf("invalid UTF-8 or offset is not a character boundary; use next_offset or encoding=base64 without match")
 	}
 	lines := strings.Split(string(b), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {

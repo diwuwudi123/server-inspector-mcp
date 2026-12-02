@@ -290,9 +290,10 @@ class SetupTests(unittest.TestCase):
         capture = self.base / 'capture'
         env = os.environ.copy()
         env.update(PATH=str(tools) + ':' + env['PATH'], TEST_CAPTURE=str(capture))
-        result = subprocess.run(['bash', str(self.repo / 'deploy/setup.sh'), '--binary', str(self.binary)], cwd=self.base, env=env, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(capture.read_text().splitlines(), [str((self.repo / 'deploy/setup.py').resolve()), '--binary', str(self.binary)])
+        for flags in [['--binary', str(self.binary)], ['add-dir'], ['add-log']]:
+            result = subprocess.run(['bash', str(self.repo / 'deploy/setup.sh')] + flags, cwd=self.base, env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(capture.read_text().splitlines(), [str((self.repo / 'deploy/setup.py').resolve())] + flags)
         self.assertFalse((self.base / 'config.json').exists())
 
 
