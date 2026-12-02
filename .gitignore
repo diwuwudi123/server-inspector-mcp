@@ -1,0 +1,14 @@
+config.json
+config.*.json
+!config.example.json
+!config.*.example.json
+skills/server-data-audit/scripts/profile.local.json
+bin/
+*.test
+private/
+deploy/known_hosts
+skills/server-data-audit/scripts/known_hosts
+runtime-logs/
+.setup.*
+__pycache__/
+*.py[cod]

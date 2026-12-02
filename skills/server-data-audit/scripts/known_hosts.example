@@ -1,0 +1,4 @@
+# Copy this template to known_hosts, which is ignored by Git.
+# Add the server host key obtained through an independently trusted channel.
+# Format: HOST KEY_TYPE BASE64_PUBLIC_KEY
+# Verify the fingerprint with the server administrator before connecting.

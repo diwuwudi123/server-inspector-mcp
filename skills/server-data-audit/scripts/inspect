@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# 自包含的离线 SDK 客户端；仅在源码变化时重建私有缓存。
+set +x
+set -Eeuo pipefail
+umask 077
+dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+cache=${INSPECT_CACHE_DIR:-${TMPDIR:-/tmp}/server-data-audit-client-$UID}
+[[ ! -L "$cache" ]] || { printf '%s\n' 'inspect: cache must not be a symlink' >&2; exit 1; }
+mkdir -m 0700 -- "$cache" 2>/dev/null || [[ -d "$cache" ]]
+[[ -d "$cache" && ! -L "$cache" && -O "$cache" ]] || { printf '%s\n' 'inspect: cache owner invalid' >&2; exit 1; }
+case $(uname -s) in
+  Darwin) mode=$(stat -f %Lp "$cache") ;;
+  *) mode=$(stat -c %a "$cache") ;;
+esac
+[[ "$mode" == 700 ]] || { printf '%s\n' 'inspect: cache must have mode 0700' >&2; exit 1; }
+cache=$(cd -- "$cache" && pwd -P)
+if command -v shasum >/dev/null; then
+  digest=$({ cat "$dir/client.go" "$dir/go.mod" "$dir/go.sum"; } | shasum -a 256)
+else
+  digest=$({ cat "$dir/client.go" "$dir/go.mod" "$dir/go.sum"; } | sha256sum)
+fi
+digest=${digest%% *}
+binary=$cache/client-$(uname -s)-$(uname -m)-$digest
+[[ ! -L "$binary" ]] || { printf '%s\n' 'inspect: cached binary must not be a symlink' >&2; exit 1; }
+if [[ ! -x "$binary" ]]; then
+  temporary=$(mktemp "$cache/.build.XXXXXX")
+  trap 'rm -f -- "$temporary"' EXIT
+  (
+    cd -- "$dir"
+    unset GOOS GOARCH
+    GOCACHE=${GOCACHE:-$cache/go-build} GOTOOLCHAIN=local GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 go build -mod=readonly -buildvcs=false -trimpath -o "$temporary" .
+  )
+  chmod 0700 "$temporary"
+  mv -f -- "$temporary" "$binary"
+  trap - EXIT
+fi
+[[ -f "$binary" && ! -L "$binary" && -O "$binary" ]] || { printf '%s\n' 'inspect: cached binary invalid' >&2; exit 1; }
+export INSPECT_PROFILE_DEFAULT="$dir/profile.local.json"
+exec "$binary" "$@"

@@ -1,0 +1,40 @@
+{
+  "http": {
+    "listen": "127.0.0.1:18080",
+    "token": "REPLACE_WITH_RANDOM_HTTP_TOKEN"
+  },
+  "projects": {
+    "example_app": {
+      "description": "示例应用，用于演示一个项目配置多个日志目录",
+      "logs": {
+        "api": {
+          "root": "/data/log/example-api",
+          "description": "API 请求处理、应用错误和标准输出"
+        },
+        "worker": {
+          "root": "/data/log/example-worker",
+          "description": "后台任务执行、重试和失败日志"
+        }
+      }
+    },
+    "another_app": {
+      "description": "另一个示例项目，可使用相同目录别名",
+      "logs": {
+        "api": {
+          "root": "/data/log/another-api",
+          "description": "另一个应用的 API 日志"
+        }
+      }
+    }
+  },
+  "mysql": {
+    "databases": {
+      "example_db": {
+        "dsn": "REPLACE_DATABASE_USER:REPLACE_DATABASE_PASSWORD@tcp(127.0.0.1:3306)/example_db?timeout=5s&readTimeout=5s&writeTimeout=5s&tls=false"
+      },
+      "another_db": {
+        "dsn": "REPLACE_DATABASE_USER:REPLACE_DATABASE_PASSWORD@tcp(127.0.0.1:3306)/another_db?timeout=5s&readTimeout=5s&writeTimeout=5s&tls=false"
+      }
+    }
+  }
+}

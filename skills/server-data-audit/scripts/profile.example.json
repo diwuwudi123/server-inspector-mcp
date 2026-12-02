@@ -1,0 +1,9 @@
+{
+  "transport": "ssh",
+  "host": "192.0.2.10",
+  "user": "REPLACE_USER",
+  "key": "~/.ssh/REPLACE_PRIVATE_KEY",
+  "known_hosts": "known_hosts",
+  "binary": "/data/www/mcp-server/bin/server-inspector",
+  "config": "/data/www/mcp-server/config.json"
+}
